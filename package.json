@@ -1,0 +1,8 @@
+{
+  "name": "ocs-pi-agent",
+  "private": true,
+  "dependencies": {
+    "@earendil-works/pi-agent-core": "1.11.0",
+    "@earendil-works/pi-ai": "1.11.0"
+  }
+}

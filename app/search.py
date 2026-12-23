@@ -1,156 +1,176 @@
 import logging
 import re
-import asyncio
+
+import httpx
+
+from app.config import settings
 
 logger = logging.getLogger(__name__)
 
-# Punctuation and whitespace
-_PUNCT_RE = re.compile('[，。、；：""\'\'！？!?\\s\xa0]+')
+_search_client: httpx.AsyncClient | None = None
 
-# Bracket content to strip: （...） or (...)
-_BRACKET_RE = re.compile(r'[（(][^)）]*[)）]')
+# Leading question tags/numbers like "【单选题】", "(多选题)", "1."
+_LEADING_TAG_RE = re.compile(
+    r"^\s*(?:[\[【\(（]\s*(?:单选|多选|判断|填空|简答|问答|不定项)题?\s*[\]】\)）]|\d+\s*[\.\、\)\）])\s*"
+)
+_IMG_PLACEHOLDER_RE = re.compile(r"\[图片\d+\]")
+_URL_RE = re.compile(r"https?://\S+")
+_WHITESPACE_RE = re.compile(r"\s+")
 
-# Common filler words in exam questions
-_FILLER_WORDS = {
-    '下列', '选项中', '本题考查', '请选择', '单选题', '多选题', '判断题', '填空题',
-    '请问', '以下', '选出', '选择', '哪些', '哪个', '那种', '几种', '什么',
-}
-
-# Function-word-like characters to split on for phrase segmentation
-_SPLIT_CHARS_RE = re.compile(r'[的着了过是在和或与及之为所而]')
-
-
-def _light_clean(text: str) -> str:
-    """Remove bracket content and normalize whitespace."""
-    text = _BRACKET_RE.sub('', text)
-    text = _PUNCT_RE.sub(' ', text)
-    return text.strip()
+# DeepSeek Search API enforces 1..128 Unicode characters for `query`
+_MAX_QUERY_LEN = 128
+_MAX_ORI_QUESTION_LEN = 500
+_MAX_CONTENT_SNIPPET = 1200
 
 
-def _tokenize(text: str) -> list[str]:
-    """Split Chinese text into rough word segments."""
-    # Split on function characters
-    parts = _SPLIT_CHARS_RE.split(text)
-    tokens = []
-    for p in parts:
-        p = p.strip()
-        if p:
-            tokens.append(p)
-    return tokens
+def get_search_client() -> httpx.AsyncClient:
+    global _search_client
+    if _search_client is None:
+        _search_client = httpx.AsyncClient(
+            timeout=settings.deepseek_search_timeout,
+            proxy=settings.proxy_url or None,
+        )
+    return _search_client
 
 
-def _extract_key_phrases(text: str) -> list[str]:
-    """Extract search-worthy phrases from a question."""
-    cleaned = _light_clean(text)
-
-    # Remove filler words
-    for fw in sorted(_FILLER_WORDS, key=len, reverse=True):
-        cleaned = cleaned.replace(fw, ' ')
-
-    # Re-split on punctuation
-    segments = [s.strip() for s in _PUNCT_RE.split(cleaned) if s.strip()]
-    if not segments:
-        segments = [cleaned]
-
-    # For each segment, try tokenizing further
-    all_tokens = []
-    for seg in segments:
-        tokens = _tokenize(seg)
-        all_tokens.extend(tokens)
-
-    # Filter: keep tokens >= 2 chars, remove pure numbers/single letters
-    phrases = []
-    for t in all_tokens:
-        t = t.strip()
-        if len(t) >= 2 and not re.match(r'^[A-H\d]+$', t):
-            phrases.append(t)
-
-    # Deduplicate, limit to 5
-    seen = set()
-    result = []
-    for p in phrases:
-        if p not in seen:
-            seen.add(p)
-            result.append(p)
-    return result[:5]
+async def close_search_client() -> None:
+    global _search_client
+    if _search_client is not None:
+        await _search_client.aclose()
+        _search_client = None
 
 
-def _build_queries(phrases: list[str]) -> list[str]:
-    """Build search queries from key phrases."""
-    queries = []
-    # Query 1: all phrases joined
-    if len(phrases) >= 2:
-        queries.append(' '.join(phrases[:3]))
-    # Query 2: top phrase + educational suffix
-    if phrases:
-        queries.append(f'{phrases[0]} 题库 答案')
-    # Query 3: top 2 phrases
-    if len(phrases) >= 2:
-        queries.append(f'{phrases[0]} {phrases[1]}')
-    # Query 4: top phrase alone
-    if phrases:
-        queries.append(phrases[0])
-    return queries
+def _resolve_api_key() -> str:
+    """Resolve DeepSeek Search API key.
+
+    Uses DEEPSEEK_SEARCH_API_KEY if set; otherwise automatically reuses AI_API_KEY
+    when AI_BASE_URL points to DeepSeek.
+    """
+    if settings.deepseek_search_api_key.strip():
+        return settings.deepseek_search_api_key.strip()
+    if "deepseek" in settings.ai_base_url.lower() and settings.ai_api_key.strip():
+        return settings.ai_api_key.strip()
+    return ""
 
 
-async def _search_single(query: str, max_results: int = 3) -> list[str]:
-    """Search a single query, return formatted snippet lines."""
+def _build_search_query(question: str) -> str:
+    """Clean question text (removing image placeholders/URLs) and fit DeepSeek's 128-char limit."""
+    cleaned = _LEADING_TAG_RE.sub("", question.strip())
+    cleaned = _IMG_PLACEHOLDER_RE.sub(" ", cleaned)
+    cleaned = _URL_RE.sub(" ", cleaned)
+    cleaned = _WHITESPACE_RE.sub(" ", cleaned).strip()
+    if len(cleaned) < 2:
+        return ""
+    if len(cleaned) <= _MAX_QUERY_LEN:
+        return cleaned
+    return cleaned[:_MAX_QUERY_LEN].rstrip()
+
+
+async def search_web(
+    question: str,
+    options: str = "",
+    max_results: int | None = None,
+) -> str:
+    """Query DeepSeek official Search API and return formatted LLM reference context."""
+    api_key = _resolve_api_key()
+    if not api_key:
+        logger.warning(
+            "DeepSeek web search skipped: set DEEPSEEK_SEARCH_API_KEY "
+            "(or use DeepSeek as AI_BASE_URL with AI_API_KEY)"
+        )
+        return ""
+
+    query = _build_search_query(question)
+    if not query:
+        return ""
+
+    count = max(1, min(50, max_results or settings.deepseek_search_count))
+    ori_question = question.strip()
+    if options:
+        ori_question = f"{ori_question}\n{options.strip()}"
+    ori_question = ori_question[:_MAX_ORI_QUESTION_LEN]
+
+    payload = {
+        "query": query,
+        "count": count,
+        "ori_question": ori_question,
+        "need_content": settings.deepseek_search_need_content,
+    }
+    headers = {
+        "Authorization": f"Bearer {api_key}",
+        "Content-Type": "application/json",
+    }
+
+    logger.info("DeepSeek search: query=%s (count=%d)", query, count)
+
     try:
-        def _sync():
-            from ddgs import DDGS
-            items = []
-            with DDGS() as ddgs:
-                for r in ddgs.text(query, max_results=max_results):
-                    title = r.get('title', '')
-                    body = r.get('body', '')
-                    # Skip clearly irrelevant results
-                    noise_kw = ['抖音', 'TikTok', '娱乐', '广告', '招聘', '下载',
-                                '小说', '漫画', '游戏', '视频', '直播', '购物',
-                                '彩票', '股票', '理财', '保险', '加盟']
-                    if any(kw in title for kw in noise_kw):
-                        continue
-                    # Skip if title/body looks like pure social media or commerce
-                    if any(kw in body[:80] for kw in ['抖音', 'TikTok', '下载APP']):
-                        continue
-                    items.append(f'- {title}: {body}')
-            return items
-
-        loop = asyncio.get_running_loop()
-        return await loop.run_in_executor(None, _sync)
+        client = get_search_client()
+        resp = await client.post(
+            settings.deepseek_search_base_url,
+            json=payload,
+            headers=headers,
+        )
+        resp.raise_for_status()
+        data = resp.json()
+    except httpx.HTTPStatusError as e:
+        logger.warning(
+            "DeepSeek search HTTP error (status=%d): %s",
+            e.response.status_code,
+            e.response.text[:300],
+        )
+        return ""
+    except (httpx.TimeoutException, httpx.ConnectError) as e:
+        logger.warning("DeepSeek search network error: %s", e)
+        return ""
     except Exception as e:
-        logger.debug("Search failed for '%s': %s", query[:60], e)
-        return []
-
-
-async def search_web(question: str, max_results: int = 5) -> str:
-    """Smart web search: extract key concepts, try multiple queries."""
-    phrases = _extract_key_phrases(question)
-    logger.info("Search: extracted key phrases: %s", phrases)
-
-    if not phrases:
-        logger.info("Search: no meaningful phrases found")
+        logger.warning("DeepSeek search unexpected error: %s", e)
         return ""
 
-    queries = _build_queries(phrases)
-    logger.info("Search: trying %d queries: %s", len(queries), queries)
-
-    all_items = []
-    seen_titles = set()
-
-    for query in queries:
-        items = await _search_single(query, max_results=3)
-        for item in items:
-            key = item[:80]
-            if key not in seen_titles:
-                seen_titles.add(key)
-                all_items.append(item)
-        if len(all_items) >= max_results:
-            break
-
-    if all_items:
-        text = '\n'.join(all_items[:max_results])
-        logger.info("Search: %d unique results", len(all_items))
-        return text
-    else:
-        logger.info("Search: no relevant results after %d queries", len(queries))
+    raw_results = data.get("results") or []
+    if not raw_results:
+        logger.info("DeepSeek search: 0 results")
         return ""
+
+    # Sort by rerank_score descending (DeepSeek score range: 0..3, >=1.5 high quality)
+    sorted_results = sorted(
+        raw_results,
+        key=lambda r: float(r.get("rerank_score") or 0.0),
+        reverse=True,
+    )
+
+    filtered = [
+        r for r in sorted_results
+        if float(r.get("rerank_score") or 0.0) >= settings.deepseek_search_min_score
+    ]
+    selected = filtered if filtered else sorted_results[:2]
+    selected = selected[:count]
+
+    formatted: list[str] = []
+    for idx, item in enumerate(selected, start=1):
+        title = (item.get("title") or "").strip()
+        summary = (item.get("summary") or item.get("snippet") or "").strip()
+        content = (item.get("content") or "").strip() if settings.deepseek_search_need_content else ""
+        score = item.get("rerank_score")
+
+        if not title and not summary and not content:
+            continue
+
+        header = f"[{idx}] {title}" if title else f"[{idx}]"
+        if score is not None:
+            header += f" (score: {float(score):.2f})"
+
+        body = summary
+        if content:
+            body = f"{summary}\n{content[:_MAX_CONTENT_SNIPPET]}" if summary else content[:_MAX_CONTENT_SNIPPET]
+
+        formatted.append(f"{header}\n{body}")
+
+    if not formatted:
+        logger.info("DeepSeek search: no usable results after filtering")
+        return ""
+
+    result_text = "\n\n".join(formatted)
+    logger.info("DeepSeek search: %d usable results (%d chars)", len(formatted), len(result_text))
+    if settings.debug:
+        logger.debug("DeepSeek search context:\n%s", result_text)
+    return result_text

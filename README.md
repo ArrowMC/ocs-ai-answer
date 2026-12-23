@@ -1,5 +1,19 @@
 # OCS AI 智能题库
 
+## Windows 一键启动 Flash
+
+双击根目录的 **一键启动.cmd**，看到 Uvicorn 显示监听地址后即可用原 OCS 配置做题。保持窗口打开，按 Ctrl+C 停止。脚本使用现有 Python 环境、DeepSeek 密钥和独立库 `data/flash-trial.db`，不修改 .env。默认 medium。在 PowerShell 中运行 `.\一键启动.cmd auto` 可让短单选和判断题优先用 low，图片、计算、多选和重试使用 medium。也可传 off、low、medium、high 或 max。
+
+执行 `python flash_trial.py report` 查看累计用量。成绩仅统计已手动标记的题。
+
+## Pi 工具和 Flash 缓存
+
+OCS 的导入内容、鉴权方式、查询和刷新接口保持原样。后端使用 Node.js 22 和 Pi Agent Core，在项目根目录运行 `npm ci --ignore-scripts` 安装锁定版本。缺少 Node 或 Pi 时会回退到 Python 检索。原有 Python 启动命令不变。
+
+本地 SQLite 命中时跳过模型和检索。启用联网搜索时，填空、简答以及命中时效和资料关键词的题目会预先检索。其他题目可由模型返回 `{"tool":"search"}` 申请检索，消耗一次模型请求。每题最多一次检索，共用三次模型请求额度。Pi 仅执行当前题目的检索工具，由 Python 访问搜索服务，最多保留两条不同摘要，每条最多 220 字符。搜索不可用时模型仍可根据题面作答。
+
+DeepSeek Flash 自动使用固定的精简系统提示。用 `GET /flash-stats` 查看当前进程的 Flash 用量，鉴权方式与查询接口相同。`responses` 为响应数，`measured` 为服务商返回有效缓存统计的响应数，`hit_tokens` 与 `miss_tokens` 是这部分响应的输入命中与未命中量，`output_tokens` 为已报告输出量。没有统计时不能据此判断命中率。原 `/stats` 仍只统计本地题库。服务商缓存规则见 [DeepSeek 官方说明](https://api-docs.deepseek.com/guides/kv_cache/)。
+
 基于自定义 AI 大模型的 OCS 网课助手题库后端服务。将 OCS 发来的题目和选项整理后发送给 AI 大模型作答，回答结果持久化存储于 SQLite 数据库，下次遇到相同题目直接返回缓存，避免重复调用 AI。
 
 ## 目录
@@ -30,8 +44,8 @@ OCS 网课助手                    本服务                        互联网/A
     │                           ├── 查询 SQLite 缓存            │
     │                           │   ├── 命中 → 直接返回         │
     │                           │   └── 未命中 ↓               │
-    │                           ├── 提取关键词 ────────────────►│  DuckDuckGo
-    │                           │◄─────── 返回搜索结果 ────────┤  搜索
+    │                           ├── Pi 按需调用联网检索工具 ───►│  DeepSeek
+    │                           │◄─────── 返回摘要结果 ────────┤  Search API
     │                           ├── 构建提示词(含搜索上下文) ──►│
     │                           │                              ├── AI 推理
     │                           │◄─────── 返回 JSON 答案 ──────┤
@@ -43,7 +57,13 @@ OCS 网课助手                    本服务                        互联网/A
 ## 功能特性
 
 - **AI 智能作答**：自动将题目、选项、题目类型整理为结构化提示词，发送给 AI 大模型推理
-- **联网搜索增强**：首次遇到题目时，自动提取关键概念词通过 DuckDuckGo 搜索互联网，将搜索结果作为参考上下文提供给 AI，交叉验证后得出更准确的答案
+- **联网搜索增强**：首次遇到题目时，自动调用 DeepSeek 官方联网搜索 API（`/v1/tools/search`），按相关性评分筛选高质量摘要作为参考上下文提供给 AI
+- **OCS 5.x (v2) 图片与公式题支持**：完整适配 OCS「图片题优化」协议（`images` base64 数组 + `suggestion_title` + `suggestion_options`），自动以多模态视觉消息发给支持识图的大模型，并在主模型不支持识图时平滑降级为纯文本作答
+- **OCS 深度适配**：
+  - 单选/多选题自动将 AI 选择的字母映射为**原始选项文本**（多选以 `#` 分隔），彻底解决网课平台“选项乱序”导致字母错选的问题
+  - 判断题统一规范化为 `正确` / `错误`，填空题多空以 `#` 分隔
+  - 自动清理 OCS 未替换的原始占位符（如 `${options}`、`${type}`），同时兼容字符串/数组选项、数字/中文题型以及 `title`/`question` 字段别名
+  - 选项乱序感知的指纹缓存：选项顺序打乱仍命中缓存且返回正确选项文本；并发同题自动去重避免重复扣费
 - **Token 鉴权**：可选的访问密码机制，防止未授权的 OCS 客户端使用题库
 - **答案持久化缓存**：回答过的题目存入 SQLite，下次相同题目毫秒级返回，节省 AI 调用费用
 - **自动缓存失效**：题目标题、类型、选项任一变化时，指纹发生变化，自动识别为新题目并重新查询 AI —— 解决"不同平台选项不同、答案不能死记"的问题
@@ -129,8 +149,19 @@ curl "http://localhost:5000/query?title=1+2等于多少&options=A.1%0AB.2%0AC.3%
 | `AI_MAX_TOKENS` | `500` | 单次回复最大 token 数 |
 | `AI_MAX_TOKENS_DEEP` | `1024` | 首次遇题时的深度推理最大 token 数（含分析文本） |
 | `AI_TIMEOUT` | `30` | AI API 请求超时（秒） |
-| `WEB_SEARCH` | `true` | 首次遇题时是否联网搜索辅助验证。设为 `false` 可关闭 |
-| `AUTH_TOKEN` | — | 访问密码。留空则不鉴权，设值后需在 OCS 的 `data.token` 中传入相同值 |
+| `VISION_BASE_URL` | — | 视觉模型 API 地址（可选，留空复用 `AI_BASE_URL`）。当题目含图片/公式且主模型不支持识图（如 `deepseek-chat`）时配置 |
+| `VISION_API_KEY` | — | 视觉模型 API Key（可选，留空复用 `AI_API_KEY`） |
+| `VISION_MODEL` | — | 视觉模型名称（如 `gpt-4o-mini`、`qwen-vl-max`、`doubao-1-5-vision-pro-32k` 等，留空复用 `AI_MODEL`） |
+| `VISION_MAX_IMAGES` | `8` | 单道题最多附带的图片张数 |
+| `WEB_SEARCH` | `true` | 首次遇题时是否调用 DeepSeek 联网搜索 API 辅助验证。设为 `false` 可关闭 |
+| `DEEPSEEK_SEARCH_API_KEY` | — | DeepSeek 联网 API Key。留空时，若 `AI_BASE_URL` 为 DeepSeek 则自动复用 `AI_API_KEY` |
+| `DEEPSEEK_SEARCH_BASE_URL` | `https://api.deepseek.com/v1/tools/search` | DeepSeek 官方 Search API 地址 |
+| `DEEPSEEK_SEARCH_COUNT` | `5` | 每次联网搜索返回的结果数（1–50） |
+| `DEEPSEEK_SEARCH_MIN_SCORE` | `1.0` | 相关性 `rerank_score` 最低过滤阈值（0–3，>= 1.5 为高质量） |
+| `DEEPSEEK_SEARCH_TIMEOUT` | `15` | 联网搜索请求超时（秒） |
+| `DEEPSEEK_SEARCH_NEED_CONTENT` | `false` | 是否拉取完整网页正文（默认 `false`，使用 600–800 字的 LLM 摘要） |
+| `ANSWER_SEPARATOR` | `#` | 多选题和多空填空题的答案分隔符（OCS 默认推荐 `#`） |
+| `AUTH_TOKEN` | — | 访问密码。留空则不鉴权，支持通过 `data.token`、URL 参数 `token` 或请求头 `Authorization: Bearer <token>` / `X-Token` 传入 |
 | `SERVER_HOST` | `0.0.0.0` | 服务监听地址 |
 | `SERVER_PORT` | `5000` | 服务监听端口 |
 | `DATABASE_PATH` | `./data/questions.db` | SQLite 数据库文件路径 |
@@ -223,22 +254,29 @@ AI_MODEL=qwen2.5
 ```json
 [
   {
+    "v": 2,
     "name": "AM共享智能题库",
     "homepage": "http://localhost:5000/",
     "url": "http://localhost:5000/query",
-    "method": "get",
+    "method": "post",
     "type": "GM_xmlhttpRequest",
     "contentType": "json",
+    "responseType": "json",
     "data": {
       "token": "your-secret-token-here",
       "title": "${title}",
       "options": "${options}",
-      "type": "${type}"
+      "type": "${type}",
+      "images": { "handler": "return (env) => env.images" },
+      "suggestion_title": "${suggestion_title}",
+      "suggestion_options": "${suggestion_options}"
     },
-    "handler": "return (res)=>res.code === 0 ? [res.data.question, res.data.answer] : undefined"
+    "handler": "return (res)=>res.code === 0 ? [res.data.question, res.data.answer] : [res.msg || '查询失败', undefined]"
   }
 ]
 ```
+
+> 以上为 OCS 5.x **v2 完整配置**，原生支持「图片题优化」（图片、数学公式题），导入后 OCS 不再提示“当前题库配置暂不支持图片、公式等题目处理”。服务端也完全兼容 `get` 方法及旧版 OCS 配置。
 
 ### 各字段说明
 
@@ -501,7 +539,7 @@ fingerprint = SHA-256(trim(title) + "|" + trim(type) + "|" + trim(options))
 
 ### single（单选题）
 
-AI 被要求从给定选项中选出唯一正确答案，返回单个字母。
+AI 从给定选项中选出正确答案后，服务端会自动将选项字母映射为**去除前缀的原始选项文本**返回给 OCS，避免平台选项乱序导致选错。
 
 ```
 问题: 中国的首都是？
@@ -512,13 +550,13 @@ AI 被要求从给定选项中选出唯一正确答案，返回单个字母。
   C. 广州
   D. 深圳
 
-AI 返回: "B"
-数据库存储: B
+AI 推理: "B"
+服务端返回 & 数据库存储: 北京
 ```
 
 ### multiple（多选题）
 
-AI 被要求选出所有正确选项，用 `#` 连接。OCS 的 handler 解析时会按 `#` 拆分。
+AI 选出所有正确选项后，服务端自动映射为原始选项文本并以 `#` 连接（符合 OCS 多选分隔符规范）。
 
 ```
 问题: 以下哪些是哺乳动物？
@@ -529,13 +567,13 @@ AI 被要求选出所有正确选项，用 `#` 连接。OCS 的 handler 解析�
   C. 猫
   D. 鳄鱼
 
-AI 返回: "A#C"
-数据库存储: A#C
+AI 推理: "A#C"
+服务端返回 & 数据库存储: 狗#猫
 ```
 
 ### judgement（判断题）
 
-判断题视为特殊的单选题。AI 会将"正确/对/是/True"映射为 A，"错误/错/否/False"映射为 B。如果选项不是标准 A/B 格式，则根据实际选项内容匹配。
+服务端统一将判断题结果规范化为 OCS 通用标准 `正确` / `错误`。
 
 ```
 问题: 地球是圆的
@@ -544,8 +582,7 @@ AI 返回: "A#C"
   A. 正确
   B. 错误
 
-AI 返回: "A"
-数据库存储: A
+服务端返回 & 数据库存储: 正确
 ```
 
 ### completion（填空题）
